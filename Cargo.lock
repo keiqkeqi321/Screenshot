@@ -4647,7 +4647,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "prism"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "arboard",
  "async-channel",
@@ -4657,7 +4657,9 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-gpui",
+ "raw-window-handle",
  "tempfile",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

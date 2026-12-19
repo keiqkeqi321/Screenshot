@@ -5,6 +5,10 @@ use crate::{
 use gpui_kit::{prelude::FluentBuilder, *};
 use nsh_platform_gpui::{AppOptions, AppView};
 use std::time::Duration;
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_SHOW, WM_CLOSE},
+};
 const SURFACE: u32 = 0x111214;
 const PANEL: u32 = 0x1c1d21;
 const MINT: u32 = 0x68d5c3;
@@ -50,6 +54,45 @@ fn icon(code: u32) -> Div {
         .text_size(px(16.))
         .child(char::from_u32(code).unwrap().to_string())
 }
+// AccessKit's fallback synthesizes a click at the node center. Dispatch the
+// same action directly so DPI or a layout change cannot target another row.
+trait Activate: Sized {
+    fn activate(self, action: impl Fn(&mut Window, &mut App) + Clone + 'static) -> Self;
+}
+impl Activate for Stateful<Div> {
+    fn activate(self, action: impl Fn(&mut Window, &mut App) + Clone + 'static) -> Self {
+        let accessible = action.clone();
+        self.on_a11y_action(AccessibleAction::Click, move |_, w, cx| accessible(w, cx))
+            .on_click(move |_, w, cx| action(w, cx))
+    }
+}
+fn hwnd(w: &Window) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(w).ok()?.as_raw() {
+        RawWindowHandle::Win32(raw) => Some(raw.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+// A dirty GPUI frame may stay queued after the Windows frame worker goes idle.
+// Invalidate this HWND only; never render recursively inside an input callback.
+fn repaint(w: &mut Window) {
+    w.refresh();
+    if let Some(hwnd) = hwnd(w) {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+    }
+}
+fn command(
+    cx: &Context<Panel>,
+    f: impl Fn(&mut Panel, &mut Window, &mut Context<Panel>) + Clone + 'static,
+) -> impl Fn(&mut Window, &mut App) + Clone + 'static {
+    let panel = cx.entity().downgrade();
+    move |w, cx| {
+        let _ = panel.update(cx, |p, cx| f(p, w, cx));
+        w.defer(cx, |w, _| repaint(w));
+    }
+}
 fn button(id: &'static str, label: &'static str, index: isize) -> Stateful<Div> {
     div()
         .id(id)
@@ -64,7 +107,6 @@ fn button(id: &'static str, label: &'static str, index: isize) -> Stateful<Div> 
         .flex()
         .items_center()
         .rounded(px(7.))
-        .hover(|s| s.bg(rgb(0x2a2d32)))
 }
 fn muted() -> u32 {
     if get(Contrast) {
@@ -86,8 +128,26 @@ fn key_name(key: u16, b: Binding) -> String {
 }
 impl Panel {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let load = settings::load();
+        let mut warning = settings::load()
+            .err()
+            .map(|e| format!("已使用默认设置 · {e}"));
         let (desktop, events) = Desktop::start();
+        let panel_hwnd = hwnd(window);
+        let tray = panel_hwnd.is_some_and(crate::tray::install);
+        if !tray {
+            window.activate_window();
+            warning = Some("托盘不可用，关闭窗口将退出 Prism".into());
+        } else if warning.is_none() {
+            if let Err(e) = settings::init_startup() {
+                warning = Some(format!("开机自启动未开启 · {e}"));
+            }
+        }
+        let start_in_tray = std::env::args_os().any(|arg| arg == "--tray");
+        if !tray || !start_in_tray {
+            if let Some(hwnd) = panel_hwnd {
+                unsafe { ShowWindow(hwnd, SW_SHOW) };
+            }
+        }
         let guide = cx.new(|cx| {
             let app = AppView::new(
                 AppOptions {
@@ -103,10 +163,12 @@ impl Panel {
             >()));
             app
         });
+        let handle = window.window_handle();
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        if !start_in_tray {
+            window.focus(&focus, cx);
+        }
         cx.spawn(async move |this, cx| {
-            let mut warning = load.err();
             while let Ok(event) = events.recv().await {
                 if this
                     .update(cx, |panel, cx| {
@@ -114,7 +176,7 @@ impl Panel {
                             Event::Ready(keys) => {
                                 panel.keys = keys;
                                 panel.status = if let Some(e) = warning.take() {
-                                    format!("已使用默认设置 · {e}")
+                                    e
                                 } else if keys.contains(&Binding::Unavailable) {
                                     "部分快捷键不可用，可用右上角按钮".into()
                                 } else if keys.contains(&Binding::Alternate) {
@@ -131,6 +193,7 @@ impl Panel {
                 {
                     break;
                 }
+                let _ = cx.update_window(handle, |_, w, _| repaint(w));
             }
         })
         .detach();
@@ -147,6 +210,7 @@ impl Panel {
         let (id, label, symbol) = [("snip", "截图", 0xE7C5), ("paste", "贴图", 0xE718)][i];
         let key = key_name(native::function_keys()[i], self.keys[i]);
         button(id, label, 20 + i as isize)
+            .hover(|s| s.bg(rgb(0x2a2d32)))
             .aria_label(format!("{label} {key}"))
             .h(px(33.))
             .px(px(10.))
@@ -166,7 +230,7 @@ impl Panel {
                     }))
                     .child(key),
             )
-            .on_click(cx.listener(move |p, _, w, cx| {
+            .activate(command(cx, move |p, w, cx| {
                 if i == 0 && get(HidePanel) {
                     w.minimize_window();
                     cx.spawn(async move |this, cx| {
@@ -219,6 +283,7 @@ impl Panel {
             index += 1;
             let on = get(flag);
             button(title, title, index)
+                .hover(|s| s.bg(rgb(0x2a2d32)))
                 .role(Role::Switch)
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .aria_description(description)
@@ -242,7 +307,7 @@ impl Panel {
                             0xf2f3f6
                         }))),
                 )
-                .on_click(cx.listener(move |p, _, _, cx| {
+                .activate(command(cx, move |p, _, cx| {
                     match settings::toggle(flag) {
                         Ok(()) if matches!(flag, SnipF2 | PinF4) => p.desktop.rebind(),
                         Ok(()) => {
@@ -258,8 +323,13 @@ impl Panel {
         let body = div().flex().flex_col().gap(px(13.));
         match self.page {
             0 => body
-                .child(section("窗口与操作"))
+                .child(section("启动与窗口"))
                 .child(group(vec![
+                    toggle(
+                        AutoStart,
+                        "开机自启动",
+                        "登录 Windows 后自动在托盘运行，不弹出设置中心",
+                    ),
                     toggle(
                         HidePanel,
                         "截图前最小化设置中心",
@@ -267,15 +337,10 @@ impl Panel {
                     ),
                     toggle(Tips, "显示取色提示", "在常规页显示取色快捷键"),
                 ]))
-                .child(section("后台运行"))
-                .child(group(vec![div()
-                    .px(px(14.))
-                    .py(px(12.))
-                    .child(info(
-                        "最小化后保持运行",
-                        "快捷键和贴图仍可使用。点击 × 退出并关闭所有贴图。",
-                    ))
-                    .into_any_element()]))
+                .child(info(
+                    "关闭窗口时收起到托盘",
+                    "快捷键和贴图继续可用。单击托盘图标打开设置，右键可退出。",
+                ))
                 .when(get(Tips), |d| {
                     d.child(
                         div()
@@ -310,13 +375,14 @@ impl Panel {
                 ))
                 .child(
                     button("rebind", "重新注册", 15)
+                        .hover(|s| s.bg(rgb(0x2a2d32)))
                         .bg(rgb(PANEL))
                         .px(px(16.))
                         .h(px(37.))
                         .w(px(112.))
                         .justify_center()
                         .child("重新注册")
-                        .on_click(cx.listener(|p, _, _, _| p.desktop.rebind())),
+                        .activate(command(cx, |p, _, _| p.desktop.rebind())),
                 ),
             3 => body
                 .child(section("框选辅助"))
@@ -375,7 +441,14 @@ impl Panel {
                     "从原始快照采样",
                     "按 P 或点工具条的取色，再单击像素。也可直接按 C。",
                 ))
-                .child(info("文字识别", "此版本尚未提供 OCR。")),
+                .child(info(
+                    "截图文字识别",
+                    "框选后单击「提取文字」，或按 O。Windows 本机离线识别，结果直接复制，截图保留。",
+                ))
+                .child(info(
+                    "中文识别",
+                    "如无法识别，请在 Windows 设置中安装简体中文语言的 OCR 组件。",
+                )),
             _ => body
                 .child(section(concat!(
                     "Prism  ",
@@ -389,7 +462,7 @@ impl Panel {
                 .child(info("渲染与捕获", "GPUI Kit · GPUI Fast · NSH · Win32 GDI"))
                 .child(info(
                     "退出之前",
-                    "贴图只在本次运行中保留，请先另存需要的内容。",
+                    "贴图只在本次运行中保留，请先另存需要的图片。",
                 )),
         }
     }
@@ -398,7 +471,7 @@ impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title_button = |close: bool| {
             let (id, label, glyph, index) = if close {
-                ("close", "退出 Prism", 0xE8BB, 23)
+                ("close", "关闭窗口并收起到托盘", 0xE8BB, 23)
             } else {
                 ("minimize", "最小化", 0xE921, 22)
             };
@@ -408,11 +481,13 @@ impl Render for Panel {
                 .text_color(rgb(muted()))
                 .hover(move |s| s.bg(rgb(if close { 0xac3441 } else { LINE })))
                 .child(icon(glyph).text_size(px(11.)))
-                .on_click(move |_, w, cx| {
-                    if close {
-                        cx.quit()
+                .activate(move |w, _| {
+                    if !close {
+                        w.minimize_window();
+                    } else if let Some(hwnd) = hwnd(w) {
+                        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
                     } else {
-                        w.minimize_window()
+                        w.remove_window();
                     }
                 })
         };
@@ -422,23 +497,40 @@ impl Render for Panel {
             .enumerate()
             .map(|(i, &(label, symbol))| {
                 let active = i == page;
+                let select = command(cx, move |p, w, cx| {
+                    if p.page != i {
+                        p.page = i;
+                        w.set_window_title(&format!("Prism 设置中心 · {label}"));
+                        cx.notify();
+                    }
+                });
+                let down = select.clone();
                 button(label, label, 1 + i as isize)
-                    .aria_selected(active)
+                    // AccessKit suppresses Windows Invoke for buttons with a selected state.
+                    .when(active, |d| d.aria_description("当前页面"))
                     .h(px(39.))
                     .px(px(12.))
                     .gap(px(13.))
                     .text_size(px(14.))
                     .text_color(rgb(if active { MINT } else { muted() }))
                     .when(active, |d| d.bg(rgb(0x203432)))
+                    .hover(move |s| s.bg(rgb(if active { 0x203432 } else { 0x2a2d32 })))
                     .child(icon(symbol))
                     .child(label)
-                    .on_click(cx.listener(move |p, _, _, cx| {
-                        p.page = i;
-                        cx.notify()
-                    }))
+                    // Change pages on press; don't depend on retaining pending clicks across focus/layout frames.
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| down(w, cx))
+                    .on_a11y_action(AccessibleAction::Click, {
+                        let f = select.clone();
+                        move |_, w, cx| f(w, cx)
+                    })
+                    .on_click(move |e, w, cx| {
+                        if !matches!(e, ClickEvent::Mouse(_)) {
+                            select(w, cx)
+                        }
+                    })
             })
             .collect::<Vec<_>>();
-        let content = self.content(cx);
+        let content = self.content(cx).id(("page", page));
         div()
             .size_full()
             .flex()
@@ -475,7 +567,7 @@ impl Render for Panel {
                             .items_center()
                             .gap(px(10.))
                             .pl(px(7.))
-                            .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+                            .window_control_area(WindowControlArea::Drag)
                             .child(div().text_size(px(25.)).text_color(rgb(MINT)).child("◈"))
                             .child(
                                 div()
@@ -520,6 +612,7 @@ impl Render for Panel {
                                 div()
                                     .id("heading")
                                     .role(Role::Heading)
+                                    .aria_label(PAGES[page].0)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(24.))
                                     .child(PAGES[page].0),
@@ -549,6 +642,7 @@ impl Render for Panel {
                         div()
                             .id("status")
                             .role(Role::Status)
+                            .aria_label(self.status.clone())
                             .flex_1()
                             .truncate()
                             .child(self.status.clone()),
@@ -561,22 +655,19 @@ pub fn run() {
     nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry_of([
         nsh_base::parts::core as nsh_base::parts::Part
     ])]);
-    application().run(|cx| {
+    let start_in_tray = std::env::args_os().any(|arg| arg == "--tray");
+    application().run(move |cx| {
         gpui_kit::init(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit()
-            }
-        })
-        .detach();
         let options = WindowOptions {
+            show: !start_in_tray,
+            focus: !start_in_tray,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(800.), px(554.)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Prism 设置中心".into()),
+                title: Some("Prism 设置中心 · 常规".into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
@@ -586,6 +677,7 @@ pub fn run() {
         let task = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| Panel::new(window, cx))
         });
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.spawn(async move |cx| {
             if let Err(e) = task.await {
                 let message: Vec<_> = format!("Prism 无法创建窗口：{e}\0")

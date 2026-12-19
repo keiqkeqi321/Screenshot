@@ -10,7 +10,11 @@ use std::{
     mem::size_of,
     ptr::{null, null_mut},
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
 };
 use windows_sys::{
     core::w,
@@ -116,6 +120,8 @@ struct Overlay {
     marks: RefCell<Marks>,
     toolbar: bar::Toolbar,
     modal: Cell<bool>,
+    ocr_result: RefCell<Option<mpsc::Receiver<Result<String, String>>>>,
+    ocr_pending: Cell<bool>,
     _session: Session,
 }
 
@@ -222,6 +228,8 @@ pub fn start() -> Result<(), String> {
                 marks: RefCell::default(),
                 toolbar,
                 modal: Cell::new(false),
+                ocr_result: RefCell::new(None),
+                ocr_pending: Cell::new(false),
                 _session: session,
             }));
         });
@@ -294,7 +302,9 @@ impl Overlay {
             };
             self.toolbar.show(
                 self.screen(r),
-                if self.picking.get() {
+                if self.ocr_pending.get() {
+                    bar::OCR
+                } else if self.picking.get() {
                     bar::PICKER
                 } else {
                     tool
@@ -391,12 +401,19 @@ impl Overlay {
         if p == self.pointer.get() {
             return;
         }
+        let screen = POINT {
+            x: p.0 + self.origin.0,
+            y: p.1 + self.origin.1,
+        };
+        if MonitorFromPoint(screen, MONITOR_DEFAULTTONULL).is_null() {
+            return;
+        }
         self.dirty_lens();
         self.pointer.set(p);
         self.dirty_lens();
     }
     unsafe fn toggle_picker(&self) {
-        if self.modal.get() || self.drag.get().is_some() {
+        if self.modal.get() || self.ocr_pending.get() || self.drag.get().is_some() {
             return;
         }
         self.dirty_lens();
@@ -407,7 +424,7 @@ impl Overlay {
         self.refresh_bar();
     }
     unsafe fn copy_color(&self) {
-        if self.modal.get() || self.drag.get().is_some() {
+        if self.modal.get() || self.ocr_pending.get() || self.drag.get().is_some() {
             return;
         }
         let pixels =
@@ -433,6 +450,115 @@ impl Overlay {
         SetTimer(self.hwnd, 73, 1800, None);
     }
 
+    unsafe fn recognize(&self) {
+        if self.modal.get()
+            || self.ocr_pending.get()
+            || self.picking.get()
+            || self.drag.get().is_some()
+        {
+            return;
+        }
+        let Some(r) = self.area.get() else {
+            return;
+        };
+        let (width, height) = (r.right - r.left, r.bottom - r.top);
+        if width <= 0 || height <= 0 {
+            self.status("请先框选要识别的文字区域".into());
+            return;
+        }
+        let pixels = unsafe {
+            let pixels = std::slice::from_raw_parts(
+                self.image.bits,
+                self.size.0 as usize * self.size.1 as usize * 4,
+            );
+            match crop(pixels, self.size.0, r) {
+                Ok(pixels) => pixels,
+                Err(e) => {
+                    self.status(e);
+                    return;
+                }
+            }
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        *self.ocr_result.borrow_mut() = Some(receiver);
+        self.ocr_pending.set(true);
+        self.refresh_bar();
+        self.status("正在识别截图文字…".into());
+        if SetTimer(self.hwnd, 74, 100, None) == 0 {
+            self.ocr_result.borrow_mut().take();
+            self.ocr_pending.set(false);
+            self.refresh_bar();
+            self.status("无法启动文字识别，请重新截图".into());
+            return;
+        }
+        if let Err(e) = thread::Builder::new()
+            .name("Prism OCR".into())
+            .spawn(move || {
+                let _ = sender.send(crate::ocr::recognize((width, height), pixels));
+            })
+        {
+            KillTimer(self.hwnd, 74);
+            self.ocr_result.borrow_mut().take();
+            self.ocr_pending.set(false);
+            self.refresh_bar();
+            self.status(format!("无法启动文字识别：{e}"));
+        }
+    }
+
+    fn status(&self, message: String) {
+        crate::native::report(message.clone());
+        unsafe {
+            self.dirty_lens();
+            *self.feedback.borrow_mut() = message;
+            self.dirty_lens();
+            SetTimer(self.hwnd, 73, 3000, None);
+        }
+    }
+
+    unsafe fn ocr_ready(&self) {
+        self.ocr_ready_with(|text| {
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(text))
+                .map_err(|e| format!("复制识别文字失败：{e}"))
+        });
+    }
+
+    unsafe fn ocr_ready_with(&self, write: impl FnOnce(String) -> Result<(), String>) {
+        let result = {
+            let receiver = self.ocr_result.borrow();
+            let Some(receiver) = receiver.as_ref() else {
+                return;
+            };
+            match receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("文字识别意外中断，请重试".into()),
+            }
+        };
+        KillTimer(self.hwnd, 74);
+        self.ocr_result.borrow_mut().take();
+        if !self.ocr_pending.replace(false) {
+            return;
+        }
+        self.refresh_bar();
+        if !ACTIVE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|s| std::ptr::eq(self, s.as_ref()))
+        }) {
+            return;
+        }
+        match result {
+            Ok(text) if text.trim().is_empty() => self.status("未识别到文字，请重新框选".into()),
+            Ok(text) => self.status(
+                write(text)
+                    .err()
+                    .unwrap_or_else(|| "文字已识别并复制".into()),
+            ),
+            Err(e) => self.status(e),
+        }
+    }
+
     unsafe fn export(&self, id: usize, r: RECT) -> Result<bool, String> {
         let pixels =
             std::slice::from_raw_parts(self.image.bits, (self.size.0 * self.size.1 * 4) as usize);
@@ -448,6 +574,9 @@ impl Overlay {
     }
     unsafe fn command(&self, id: usize) {
         if self.modal.get() || self.drag.get().is_some() {
+            return;
+        }
+        if self.ocr_pending.get() && id != bar::CLOSE {
             return;
         }
         if id == bar::PICKER {
@@ -469,6 +598,7 @@ impl Overlay {
             return;
         }
         match id {
+            bar::OCR => self.recognize(),
             bar::CLOSE => self.close(),
             bar::PIN | bar::COPY | bar::SAVE => {
                 self.modal.set(true);
@@ -534,7 +664,15 @@ impl Overlay {
     unsafe fn paint_region(&self, dirty: RECT) -> bool {
         let dc = self.back.dc;
         IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
-        if BitBlt(
+        // Selection pixels come straight from the snapshot, skip the mask underneath.
+        let clip = SaveDC(dc);
+        if clip == 0 {
+            return false;
+        }
+        if let Some(r) = self.area.get() {
+            ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+        }
+        let ok = BitBlt(
             dc,
             dirty.left,
             dirty.top,
@@ -544,8 +682,8 @@ impl Overlay {
             dirty.left,
             dirty.top,
             SRCCOPY,
-        ) == 0
-        {
+        ) != 0;
+        if RestoreDC(dc, clip) == 0 || !ok {
             return false;
         }
         if let Some(r) = self.area.get() {
@@ -574,7 +712,7 @@ impl Overlay {
                     return false;
                 }
                 let brush = GetStockObject(DC_BRUSH);
-                SetDCBrushColor(dc, 0x00c6e176);
+                SetDCBrushColor(dc, 0x00c3d568);
                 let mut frame = r;
                 InflateRect(&mut frame, 1, 1);
                 FrameRect(dc, &frame, brush);
@@ -590,7 +728,7 @@ impl Overlay {
                                 right: x + 5,
                                 bottom: y + 5,
                             };
-                            SetDCBrushColor(dc, 0x00c6e176);
+                            SetDCBrushColor(dc, 0x00c3d568);
                             FillRect(dc, &handle, brush);
                             SetDCBrushColor(dc, 0x00232119);
                             FrameRect(dc, &handle, brush);
@@ -694,7 +832,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 crate::native::report("绘制截图浮层失败".into());
             }
         }
-        WM_LBUTTONDOWN if !s.modal.get() => {
+        WM_LBUTTONDOWN if !s.modal.get() && !s.ocr_pending.get() => {
             s.point(s.raw_mouse(lp));
             if s.picking.get() {
                 s.copy_color();
@@ -742,6 +880,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             s.refresh_bar();
         }
         WM_COMMAND => s.command(wp),
+        WM_TIMER if wp == 74 => s.ocr_ready(),
         WM_KEYDOWN | WM_SYSKEYDOWN if wp == VK_ESCAPE as usize && !s.modal.get() => {
             if s.picking.get() {
                 s.toggle_picker();
@@ -759,6 +898,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if lp & (1 << 30) == 0 {
                     s.copy_color();
                 }
+            } else if plain && wp == VK_O as usize && lp & (1 << 30) == 0 {
+                s.recognize();
             } else if s.picking.get() && plain {
                 let (x, y) = s.pointer.get();
                 let next = match wp as u16 {
@@ -804,6 +945,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_DISPLAYCHANGE | WM_CLOSE => s.close(),
         WM_NCDESTROY => {
+            s.ocr_result.borrow_mut().take();
+            s.ocr_pending.set(false);
             ACTIVE.with(|slot| slot.borrow_mut().take());
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
@@ -814,6 +957,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 impl Overlay {
     unsafe fn close(&self) {
+        KillTimer(self.hwnd, 74);
+        self.ocr_result.borrow_mut().take();
+        self.ocr_pending.set(false);
         // ReleaseCapture and DestroyWindow can synchronously re-enter window_proc.
         ACTIVE.with(|slot| slot.borrow_mut().take());
         if GetCapture() == self.hwnd {
@@ -826,6 +972,110 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    #[ignore = "Release benchmark on an interactive desktop; no files or clipboard writes"]
+    fn release_timing() {
+        use std::time::Instant;
+        use windows_sys::Win32::{
+            Graphics::Dwm::DwmFlush, System::Threading::GetCurrentThreadId, UI::HiDpi::*,
+        };
+        fn report(label: &str, mut us: Vec<u128>) {
+            us.sort_unstable();
+            let n = us.len();
+            println!(
+                "{label} n={n} p50={:.3} p95={:.3} ms",
+                us[n.div_ceil(2) - 1] as f64 / 1000.,
+                us[(95 * n).div_ceil(100) - 1] as f64 / 1000.
+            );
+        }
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut msg = MSG::default();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            let (mut first, mut composed) = (Vec::new(), Vec::new());
+            for i in 0..21 {
+                assert_eq!(DwmFlush(), 0);
+                let t = Instant::now();
+                assert_ne!(
+                    PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, 1, (VK_F1 as isize) << 16),
+                    0
+                );
+                assert!(GetMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY) > 0);
+                assert_eq!((msg.message, msg.wParam), (WM_HOTKEY, 1));
+                start().unwrap();
+                assert_ne!(GdiFlush(), 0);
+                let dt = t.elapsed().as_micros();
+                assert_eq!(DwmFlush(), 0);
+                let total = t.elapsed().as_micros();
+                let s = ACTIVE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+                assert!(s.mask_light.get().is_some());
+                if i == 0 {
+                    println!("desktop {:?} origin {:?}", s.size, s.origin);
+                } else {
+                    first.push(dt);
+                    composed.push(total);
+                }
+                s.close();
+            }
+            report("WM_HOTKEY to GdiFlush", first);
+            report("WM_HOTKEY through DwmFlush", composed);
+            let size = (3840, 2160);
+            let owner = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            let s = Overlay {
+                hwnd: owner,
+                origin: (0, 0),
+                size,
+                image: Dib::new(3840, 2160).unwrap(),
+                back: Dib::new(3840, 2160).unwrap(),
+                masked: Dib::new(3840, 2160).unwrap(),
+                mask_light: Cell::new(None),
+                picking: Cell::new(false),
+                pointer: Cell::new((0, 0)),
+                feedback: RefCell::default(),
+                drag: Cell::new(Some(Drag::New((40, 40), None))),
+                area: Cell::new(None),
+                marks: RefCell::default(),
+                toolbar: bar::Toolbar::new(owner, false).unwrap(),
+                modal: Cell::new(false),
+                ocr_result: RefCell::new(None),
+                ocr_pending: Cell::new(false),
+                _session: Session,
+            };
+            let out = Dib::new(3840, 2160).unwrap();
+            assert_ne!(PatBlt(s.image.dc, 0, 0, 3840, 2160, WHITENESS), 0);
+            let mut times = Vec::new();
+            for i in 0..105 {
+                let t = Instant::now();
+                s.change(s.drag.get().unwrap(), (3780 + i % 40, 2110 + i % 35));
+                assert!(s.paint(out.dc, edit::bounds(size)));
+                assert_ne!(GdiFlush(), 0);
+                if i >= 5 {
+                    times.push(t.elapsed().as_micros());
+                }
+            }
+            assert_eq!(GetPixel(out.dc, 50, 100), 0x00ffffff);
+            assert_eq!(GetPixel(out.dc, 39, 100), 0x00c3d568);
+            assert_eq!(GetPixel(out.dc, 20, 100), GetPixel(s.masked.dc, 20, 100));
+            assert_ne!(GetPixel(out.dc, 20, 100), 0x00ffffff);
+            report("4K offscreen drag", times);
+            DestroyWindow(owner);
+        }
+    }
 
     #[test]
     #[ignore = "briefly displays a capture overlay; never saves pixels or touches the clipboard"]
@@ -880,7 +1130,7 @@ mod tests {
                 0
             );
             assert_ne!(GdiFlush(), 0);
-            let pixels = std::slice::from_raw_parts(image.bits, (size.0 * size.1 * 4) as usize);
+            let pixels = || std::slice::from_raw_parts(image.bits, (size.0 * size.1 * 4) as usize);
             let mut checked = 0;
             for (sx, sy) in [
                 (-1800, 300),
@@ -891,7 +1141,7 @@ mod tests {
                 (2559, 1439),
             ] {
                 let p = (sx - x, sy - y);
-                if let Some([r, g, b]) = picker::sample(pixels, size, p) {
+                if let Some([r, g, b]) = picker::sample(pixels(), size, p) {
                     let expected = r as u32 | ((g as u32) << 8) | ((b as u32) << 16);
                     assert_eq!(GetPixel(image.dc, p.0, p.1), expected);
                     // Refresh just this pixel before comparing a live desktop that may animate.
@@ -912,7 +1162,7 @@ mod tests {
                             0
                         );
                         assert_ne!(GdiFlush(), 0);
-                        let current = picker::sample(pixels, size, p).unwrap();
+                        let current = picker::sample(pixels(), size, p).unwrap();
                         assert_eq!(
                             current,
                             [
@@ -948,14 +1198,28 @@ mod tests {
                 m.update((180, 180), s.area.get().unwrap());
                 m.finish();
             }
-            s.toggle_picker();
+            let toolbar = s.toolbar.hwnd();
+            assert_eq!(
+                SendMessageW(toolbar, WM_MOUSEACTIVATE, 0, 0),
+                MA_NOACTIVATE as isize
+            );
+            let focus = GetFocus();
+            SendMessageW(s.hwnd, WM_COMMAND, bar::PICKER, 0);
+            assert_eq!(GetFocus(), focus);
             assert!(s.picking.get());
+            let p = (30 - s.origin.0, 30 - s.origin.1);
+            s.point(p);
+            SendMessageW(s.hwnd, WM_KEYDOWN, VK_RIGHT as usize, 0);
+            assert_eq!(s.pointer.get(), (p.0 + 1, p.1));
+            assert_eq!(s.pixel(s.size), (s.size.0 - 1, s.size.1 - 1));
+            assert_eq!(s.mouse(-1), (0, 0));
+            assert_eq!(s.raw_mouse(-1), (-1, -1));
             for id in [bar::UNDO, bar::RECTANGLE, bar::COPY, bar::SAVE, bar::PIN] {
                 s.command(id);
             }
             assert!(s.marks.borrow().can_undo());
             assert_eq!(s.marks.borrow().tool, bar::INK);
-            s.toggle_picker();
+            SendMessageW(s.hwnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
             let r = s.area.get().unwrap();
             assert_eq!((r.left, r.top, r.right, r.bottom), (100, 100, 300, 250));
             assert!(!s.picking.get());
@@ -966,6 +1230,83 @@ mod tests {
             assert!(!s.picking.get());
             s.drag.set(None);
             s.close();
+        }
+    }
+
+    #[test]
+    #[ignore = "native overlay OCR states; generated blank pixels, never writes clipboard"]
+    fn ocr_empty_result_cancel_and_input_guards() {
+        unsafe {
+            use std::time::{Duration, Instant};
+            use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+            let before = GetClipboardSequenceNumber();
+            start().unwrap();
+            let s = ACTIVE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+            let r = selection((100, 100), (500, 300), s.size);
+            let hwnd = s.hwnd;
+            SendMessageW(hwnd, WM_KEYDOWN, VK_O as usize, 0);
+            assert!(!s.ocr_pending.get());
+            s.area.set(Some(r));
+            s.command(bar::INK);
+            s.toggle_picker();
+            s.command(bar::OCR);
+            assert!(!s.ocr_pending.get());
+            s.toggle_picker();
+            SendMessageW(hwnd, WM_KEYDOWN, VK_O as usize, 1 << 30);
+            assert!(!s.ocr_pending.get());
+            assert_ne!(PatBlt(s.image.dc, 0, 0, s.size.0, s.size.1, WHITENESS), 0);
+            assert_ne!(GdiFlush(), 0);
+            SendMessageW(hwnd, WM_COMMAND, bar::OCR, 0);
+            assert!(s.ocr_pending.get());
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, (110 << 16) | 110);
+            assert!(s.drag.get().is_none());
+            s.command(bar::UNDO);
+            s.command(bar::RECTANGLE);
+            assert_eq!(s.marks.borrow().tool, bar::INK);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while s.ocr_pending.get() && Instant::now() < deadline {
+                s.ocr_ready();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!s.ocr_pending.get(), "OCR did not finish in time");
+            assert!(
+                s.feedback.borrow().contains("未识别到文字"),
+                "{}",
+                s.feedback.borrow()
+            );
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(GetClipboardSequenceNumber(), before);
+            let mut copied = String::new();
+            for result in [
+                Ok("文字 Prism 2026\n第二行".into()),
+                Ok(" ".into()),
+                Err("引擎错误".into()),
+            ] {
+                let (sender, receiver) = mpsc::sync_channel(1);
+                *s.ocr_result.borrow_mut() = Some(receiver);
+                s.ocr_pending.set(true);
+                sender.send(result).unwrap();
+                s.ocr_ready_with(|text| {
+                    copied = text;
+                    Ok(())
+                });
+                assert!(!s.ocr_pending.get());
+            }
+            assert_eq!(copied, "文字 Prism 2026\n第二行");
+            let (sender, receiver) = mpsc::sync_channel(1);
+            *s.ocr_result.borrow_mut() = Some(receiver);
+            s.ocr_pending.set(true);
+            sender.send(Ok("test".into())).unwrap();
+            s.ocr_ready_with(|_| Err("剪贴板被占用".into()));
+            assert_eq!(&*s.feedback.borrow(), "剪贴板被占用");
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            let (sender, receiver) = mpsc::sync_channel(1);
+            *s.ocr_result.borrow_mut() = Some(receiver);
+            s.ocr_pending.set(true);
+            s.command(bar::CLOSE);
+            assert_eq!(IsWindow(hwnd), 0);
+            assert!(sender.send(Ok("cancelled".into())).is_err());
+            assert_eq!(GetClipboardSequenceNumber(), before);
         }
     }
 
